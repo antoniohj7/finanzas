@@ -156,3 +156,12 @@ header.top{position:sticky;top:0;z-index:20;background:var(--bg);padding-top:env
   body{user-select:none;-webkit-user-select:none}
   input,textarea,select{user-select:text;-webkit-user-select:text}
 }
+
+/* ================= IMPORTADORES ================= */
+.maprow{display:grid;gap:8px;border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px;background:#fff}
+.maprow select,.maprow input{width:100%}
+.barrow{margin-bottom:9px}
+.barrow .bl{display:flex;justify-content:space-between;gap:10px;font-size:13px;margin-bottom:3px}
+.barrow .bar{height:7px;background:#e8e7e2;border-radius:4px;overflow:hidden}
+.barrow .bar i{display:block;height:100%;background:var(--teal);border-radius:4px}
+@media (min-width:701px){.maprow{grid-template-columns:1.2fr 1.4fr 1fr;align-items:end}}

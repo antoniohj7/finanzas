@@ -3,6 +3,8 @@
 // =====================================================================
 import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
+import { parseMoneyManager, planAccounts, planCategories, summarize, transferCategoryName, guessAccountType, normName, cleanAccountName } from "./mm.js";
+import { parseTradeRepublic, buildPositions } from "./tr.js";
 
 const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const $ = (s, r = document) => r.querySelector(s);
@@ -12,7 +14,7 @@ const TYPE_LABEL = { banco: "Bancos", broker: "Brokers", cripto: "Cripto", efect
 const ASSET_LABEL = { etf: "ETF", fondo: "Fondo", accion: "Acción", cripto: "Cripto", oro: "Oro", otro: "Otro" };
 const FEATURED_BANKS = ["BBVA", "ABANCA", "Abanca"];
 
-const state = { accounts: [], categories: [], holdings: [], connections: [], view: "resumen", period: "12m" };
+const state = { uid: null, accounts: [], categories: [], holdings: [], connections: [], view: "resumen", period: "12m" };
 let charts = [];
 
 // ---------------- utilidades ----------------
@@ -138,7 +140,7 @@ function isTransfer(t) { return catById(t.category_id)?.kind === "transferencia"
 // ======================================================================
 async function viewResumen(el) {
   const [txs, hist, nw] = await Promise.all([
-    fetchAll(() => sb.from("transactions").select("booking_date, amount, category_id").order("booking_date")),
+    fetchAll(() => sb.from("transactions").select("booking_date, amount, category_id, subcategory").order("booking_date")),
     sb.from("monthly_history").select("*").order("ym"),
     sb.from("networth_snapshots").select("date,total").order("date"),
   ]);
@@ -176,6 +178,13 @@ async function viewResumen(el) {
     catTotals[name] = (catTotals[name] || 0) - Number(t.amount);
   }
   const catList = Object.entries(catTotals).sort((a, b) => b[1] - a[1]);
+  const subTotals = {};
+  for (const t of txs) {
+    if (t.amount >= 0 || isTransfer(t) || !t.subcategory || !periodSet.has(ymOf(t.booking_date))) continue;
+    const k = `${catById(t.category_id)?.name || "Sin categoría"} › ${t.subcategory}`;
+    subTotals[k] = (subTotals[k] || 0) - Number(t.amount);
+  }
+  const subList = Object.entries(subTotals).sort((a, b) => b[1] - a[1]).slice(0, 10);
 
   el.innerHTML = `
     <div class="row" style="margin-bottom:14px">
@@ -198,7 +207,8 @@ async function viewResumen(el) {
     <div class="grid g2">
       <div class="card"><h3>Evolución del patrimonio</h3><div class="chart"><canvas id="cNw"></canvas></div></div>
       <div class="card"><h3>Gastos por categoría</h3>${catList.length ? `<div class="chart tall"><canvas id="cCat"></canvas></div>` : `<p class="muted">Aún no hay movimientos con detalle en este periodo.</p>`}</div>
-    </div>`;
+    </div>
+    ${subList.length ? `<div class="card"><h3>En qué se va el dinero (subcategorías)</h3>${subList.map(([k, v]) => `<div class="barrow"><div class="bl"><span>${esc(k)}</span><strong>${eur(v)}</strong></div><div class="bar"><i style="width:${Math.max(3, Math.round((v / subList[0][1]) * 100))}%"></i></div></div>`).join("")}</div>` : ""}`;
 
   el.querySelectorAll("[data-p]").forEach((b) => (b.onclick = () => { state.period = b.dataset.p; render(); }));
 
@@ -259,7 +269,7 @@ async function viewMovimientos(el) {
     if (txFilter.account) q = q.eq("account_id", txFilter.account);
     if (txFilter.category === "none") q = q.is("category_id", null);
     else if (txFilter.category) q = q.eq("category_id", txFilter.category);
-    if (txFilter.q) q = q.or(`description.ilike.%${txFilter.q.replace(/[,()]/g, " ")}%,counterparty.ilike.%${txFilter.q.replace(/[,()]/g, " ")}%`);
+    if (txFilter.q) q = q.or(`description.ilike.%${txFilter.q.replace(/[,()]/g, " ")}%,counterparty.ilike.%${txFilter.q.replace(/[,()]/g, " ")}%,subcategory.ilike.%${txFilter.q.replace(/[,()]/g, " ")}%`);
     const rows = check(await q.limit(1000));
     const real = rows.filter((t) => !isTransfer(t));
     const inc = real.filter((t) => t.amount > 0).reduce((s, t) => s + Number(t.amount), 0);
@@ -268,7 +278,7 @@ async function viewMovimientos(el) {
     $("#txBody").innerHTML = rows.length ? rows.map((t) => `
       <tr data-id="${t.id}">
         <td style="white-space:nowrap">${fmtDate(t.booking_date)}</td>
-        <td><div>${esc(t.description || t.counterparty || "—")}</div>${t.counterparty && t.counterparty !== t.description ? `<div class="muted" style="font-size:11px">${esc(t.counterparty)}</div>` : ""}${t.notes ? `<div class="muted" style="font-size:11px">📝 ${esc(t.notes)}</div>` : ""}</td>
+        <td><div>${esc(t.description || t.counterparty || "—")}${t.subcategory ? ` <span class="badge">${esc(t.subcategory)}</span>` : ""}</div>${t.counterparty && t.counterparty !== t.description ? `<div class="muted" style="font-size:11px">${esc(t.counterparty)}</div>` : ""}${t.notes ? `<div class="muted" style="font-size:11px">📝 ${esc(t.notes)}</div>` : ""}</td>
         <td class="muted" style="font-size:12px">${esc(accById(t.account_id)?.name || "")}</td>
         <td><select data-cat>${catOptions(t.category_id)}</select></td>
         <td class="num ${t.amount >= 0 ? "pos" : ""}">${eur2(Number(t.amount))}</td>
@@ -318,10 +328,11 @@ async function viewMovimientos(el) {
       <label class="f">Concepto<input name="description" value="${esc(t?.description || "")}"></label>
       <label class="f">Cuenta<select name="account_id" ${t && t.source === "enablebanking" ? "disabled" : ""}>${accs.map((a) => `<option value="${a.id}" ${a.id === t?.account_id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select></label>
       <label class="f">Categoría<select name="category_id">${catOptions(t?.category_id)}</select></label>
+      <label class="f">Subcategoría<input name="subcategory" value="${esc(t?.subcategory || "")}"></label>
       <label class="f">Notas<input name="notes" value="${esc(t?.notes || "")}"></label>
       ${t && t.source !== "enablebanking" ? `<button type="button" class="btn danger" id="delTx">Borrar movimiento</button>` : ""}`,
     async (fd) => {
-      const row = { booking_date: fd.booking_date, amount: parseFloat(fd.amount), description: fd.description || null, category_id: fd.category_id || null, notes: fd.notes || null };
+      const row = { booking_date: fd.booking_date, amount: parseFloat(fd.amount), description: fd.description || null, category_id: fd.category_id || null, subcategory: fd.subcategory || null, notes: fd.notes || null };
       if (t) {
         if (t.source === "enablebanking") { delete row.amount; delete row.booking_date; }
         check(await sb.from("transactions").update(row).eq("id", t.id));
@@ -357,7 +368,7 @@ async function viewCuentas(el) {
   el.innerHTML = `
     <div class="row" style="justify-content:space-between;margin-bottom:12px">
       <div><span class="muted">Patrimonio neto</span> <strong style="font-size:18px">${eur(total)}</strong></div>
-      <div class="row"><button class="btn primary" id="btnConnect">Conectar banco</button><button class="btn" id="btnNewAcc">+ Cuenta manual</button></div>
+      <div class="row">${BANK_SYNC ? `<button class="btn primary" id="btnConnect">Conectar banco</button>` : ""}<button class="btn" id="btnNewAcc">+ Cuenta</button></div>
     </div>
     ${groups.map((g) => {
       const list = activeAccounts().filter((a) => a.type === g);
@@ -372,14 +383,14 @@ async function viewCuentas(el) {
               ${a.balance_updated_at ? ` · saldo a ${fmtDate(a.balance_updated_at)}` : ""}
               ${conn?.last_error ? `<div class="neg" style="font-size:11px">${esc(conn.last_error)}</div>` : ""}</div></div>
             <div style="text-align:right"><div style="font-weight:600">${eur2(accountValue(a))}</div>
-              <button class="link" data-edit>editar</button>${conn && conn.status !== "active" ? ` · <button class="link" data-reconnect>reconectar</button>` : ""}</div>
+              <button class="link" data-edit>editar</button>${BANK_SYNC && conn && conn.status !== "active" ? ` · <button class="link" data-reconnect>reconectar</button>` : ""}</div>
           </div>`;
         }).join("")}</div>`;
     }).join("")}
     ${state.accounts.some((a) => a.archived) ? `<p class="hint">Cuentas archivadas: ${state.accounts.filter((a) => a.archived).map((a) => esc(a.name)).join(", ")}</p>` : ""}
-    <p class="hint">Las cuentas automáticas se sincronizan cada mañana. El consentimiento bancario (PSD2) dura como máximo 180 días: la app te avisa antes de que caduque.</p>`;
+    ${BANK_SYNC ? `<p class="hint">Las cuentas automáticas se sincronizan cada mañana. El consentimiento bancario (PSD2) dura como máximo 180 días.</p>` : `<p class="hint">Los movimientos entran desde <a href="#importar">Importar</a>. Actualiza aquí el saldo de cada cuenta de vez en cuando para que el patrimonio sea exacto.</p>`}`;
 
-  $("#btnConnect").onclick = () => connectDialog();
+  if ($("#btnConnect")) $("#btnConnect").onclick = () => connectDialog();
   $("#btnNewAcc").onclick = () => accountDialog(null);
   el.querySelectorAll(".acc").forEach((row) => {
     const a = accById(row.dataset.id);
@@ -440,7 +451,7 @@ function accountDialog(a) {
     if (!isEB && row.current_balance !== undefined && (saved.type === "banco" || saved.type === "efectivo")) {
       await sb.from("balance_snapshots").upsert({ account_id: saved.id, date: today(), balance: row.current_balance }, { onConflict: "account_id,date" });
     }
-    await callFn({ action: "snapshot" }).catch(() => {});
+    await saveSnapshot().catch((e) => console.warn("snapshot", e));
     toast("Cuenta guardada");
     await loadBase(); render();
   });
@@ -465,7 +476,7 @@ async function viewInversiones(el) {
     <div class="row" style="margin-bottom:12px">
       <button class="btn primary" id="btnOp">Registrar compra / venta</button>
       <button class="btn" id="btnHolding">+ Posición</button>
-      <button class="btn" id="btnPrices">Actualizar precios cripto</button>
+      ${BANK_SYNC ? `<button class="btn" id="btnPrices">Actualizar precios cripto</button>` : ""}
     </div>
     <div class="tablebox stack stack-inv" style="margin-bottom:14px"><table><thead><tr><th>Activo</th><th>Plataforma</th><th class="num">Cantidad</th><th class="num">Aportado</th><th class="num">Precio</th><th class="num">Valor</th><th class="num">+/−</th><th></th></tr></thead>
       <tbody>${state.holdings.length ? state.holdings.map((h) => {
@@ -483,7 +494,7 @@ async function viewInversiones(el) {
 
   $("#btnOp").onclick = () => opDialog();
   $("#btnHolding").onclick = () => holdingDialog(null);
-  $("#btnPrices").onclick = async (e) => {
+  if ($("#btnPrices")) $("#btnPrices").onclick = async (e) => {
     e.target.disabled = true;
     try { const r = await callFn({ action: "prices" }); toast(`${r.prices} precios actualizados`); await loadBase(); render(); }
     catch (err) { toast("Error: " + err.message); }
@@ -518,9 +529,9 @@ function holdingDialog(h) {
       <label class="f">Cantidad (participaciones)<input type="number" step="any" name="quantity" value="${h?.quantity ?? 0}"></label>
       <label class="f">Total aportado (€)<input type="number" step="0.01" name="cost_basis" value="${h?.cost_basis ?? 0}"></label>
       <label class="f">Precio actual (€)<input type="number" step="any" name="last_price" value="${h?.last_price ?? ""}"></label>
-      <label class="f">Precio<select name="price_source"><option value="manual">Manual</option><option value="bitvavo" ${h?.price_source === "bitvavo" ? "selected" : ""}>Automático (cripto)</option></select></label>
+      <label class="f">Precio<select name="price_source"><option value="manual">Manual</option>${BANK_SYNC ? `<option value="bitvavo" ${h?.price_source === "bitvavo" ? "selected" : ""}>Automático (cripto)</option>` : ""}</select></label>
     </div>
-    <p class="hint" style="margin:0">Fondos y ETF: actualiza el precio (o el valor) de vez en cuando. Cripto en automático se actualiza sola cada día.</p>
+    <p class="hint" style="margin:0">Acciones, fondos, ETF y cripto: actualiza el precio actual de vez en cuando (el valor de la posición es cantidad × precio).</p>
     ${h ? `<button type="button" class="btn danger" id="delH">Borrar posición</button>` : ""}`,
   async (fd) => {
     const row = {
@@ -531,7 +542,7 @@ function holdingDialog(h) {
     if (!h || row.last_price !== (h.last_price == null ? null : Number(h.last_price))) row.price_updated_at = new Date().toISOString();
     if (h) check(await sb.from("holdings").update(row).eq("id", h.id));
     else check(await sb.from("holdings").insert(row));
-    await callFn({ action: "snapshot" }).catch(() => {});
+    await saveSnapshot().catch((e) => console.warn("snapshot", e));
     toast("Posición guardada");
     await loadBase(); render();
   });
@@ -564,7 +575,7 @@ function opDialog() {
     const upd = { quantity, cost_basis: Math.round(cost_basis * 100) / 100 };
     if (qty && fd.type !== "dividendo" && h.price_source === "manual") { upd.last_price = amount / qty; upd.price_updated_at = new Date().toISOString(); }
     check(await sb.from("holdings").update(upd).eq("id", h.id));
-    await callFn({ action: "snapshot" }).catch(() => {});
+    await saveSnapshot().catch((e) => console.warn("snapshot", e));
     toast("Operación registrada");
     await loadBase(); render();
   });
@@ -597,7 +608,8 @@ async function sha(s) {
 
 function viewImportar(el) {
   el.innerHTML = `
-    <div class="card"><h3>Importar CSV</h3>
+    ${importCardsHtml()}
+    <div class="card"><h3>Otro CSV (genérico)</h3>
       <p class="hint" style="margin-top:0">Sirve para el histórico de cualquier banco o broker (Trade Republic, MyInvestor, Bitvavo…). Exporta el CSV desde su web/app, súbelo aquí y dime qué columna es cada cosa.</p>
       <div class="row">
         <select id="impKind"><option value="tx">Movimientos de una cuenta</option><option value="inv">Operaciones de inversión</option></select>
@@ -606,6 +618,7 @@ function viewImportar(el) {
       </div>
     </div>
     <div id="impMap"></div>`;
+  wireImporters(el);
 
   $("#impFile").onchange = (e) => {
     const file = e.target.files[0];
@@ -740,6 +753,238 @@ async function viewAjustes(el) {
 }
 
 // ======================================================================
+// IMPORTADORES: Money Manager (.xlsx) y Trade Republic (.csv)
+// ======================================================================
+const BANK_SYNC = false; // sincronización bancaria (Enable Banking) desactivada: los datos entran por importación
+
+// Foto diaria del patrimonio y de cada cuenta (antes lo hacía la función de servidor)
+async function saveSnapshot() {
+  await loadBase();
+  const { liq, inv, total } = networth();
+  const d = today(), r = (n) => Math.round(n * 100) / 100;
+  check(await sb.from("networth_snapshots").upsert({ user_id: state.uid, date: d, total: r(total), liquidity: r(liq), investments: r(inv) }, { onConflict: "user_id,date" }));
+  const rows = activeAccounts().filter((a) => a.include_in_networth).map((a) => ({ user_id: state.uid, account_id: a.id, date: d, balance: r(accountValue(a)) }));
+  if (rows.length) check(await sb.from("balance_snapshots").upsert(rows, { onConflict: "account_id,date" }));
+}
+
+async function ensureCategories(list) {
+  const have = new Set(state.categories.map((c) => normName(c.name)));
+  const seen = new Set();
+  const miss = list.filter((c) => { const k = normName(c.name); if (have.has(k) || seen.has(k)) return false; seen.add(k); return true; });
+  if (miss.length) {
+    check(await sb.from("categories").insert(miss.map((c) => ({ name: c.name, kind: c.kind, color: c.color || C.gray }))));
+    state.categories = check(await sb.from("categories").select("*").order("kind").order("name"));
+  }
+}
+const catIdByName = (name) => (name ? state.categories.find((c) => normName(c.name) === normName(name))?.id ?? null : null);
+const dbHint = (e) => (/subcategory/.test(e.message) ? new Error("Falta la columna subcategory: ejecuta de nuevo supabase/01_schema.sql en el SQL Editor de Supabase.") : e);
+
+function importCardsHtml() {
+  return `
+    <div class="card"><h3>Money Manager (.xlsx)</h3>
+      <p class="hint" style="margin-top:0">Exporta tus movimientos desde Money Manager a Excel y súbelos aquí. Puedes subir el año entero cada mes: lo que ya está importado no se duplica.</p>
+      <input type="file" id="mmFile" accept=".xlsx,.xls,.csv">
+      <div id="mmOut" style="margin-top:12px"></div>
+    </div>
+    <div class="card"><h3>Trade Republic (.csv)</h3>
+      <p class="hint" style="margin-top:0">Exporta tus movimientos de Trade Republic en CSV. Importa tus posiciones (compras, ventas, dividendos) y los movimientos de la cuenta (tarjeta, intereses, transferencias).</p>
+      <input type="file" id="trFile" accept=".csv,.txt">
+      <div id="trOut" style="margin-top:12px"></div>
+    </div>`;
+}
+
+function wireImporters(el) {
+  $("#mmFile").onchange = (e) => { const f = e.target.files[0]; if (f) mmRead(f); };
+  $("#trFile").onchange = (e) => { const f = e.target.files[0]; if (f) trRead(f); };
+}
+
+const fmtRange = (a, b) => `${fmtDate(a)} → ${fmtDate(b)}`;
+const chunks = (arr, n = 500) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n));
+
+// ---------------- Money Manager ----------------
+async function mmRead(file) {
+  const out = $("#mmOut");
+  out.innerHTML = `<p class="muted">Leyendo el archivo…</p>`;
+  try {
+    if (typeof XLSX === "undefined") throw new Error("No se pudo cargar el lector de Excel (¿sin conexión?). Recarga la página.");
+    const wb = XLSX.read(await file.arrayBuffer(), { type: "array" });
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: "" });
+    const { records, skipped } = parseMoneyManager(rows);
+    if (!records.length) throw new Error("No he encontrado movimientos en el archivo.");
+    await mmPreview(records, skipped);
+  } catch (e) { out.innerHTML = `<p class="neg">${esc(e.message)}</p>`; console.error(e); }
+}
+
+async function mmPreview(records, skipped) {
+  const out = $("#mmOut");
+  const s = summarize(records);
+  const plan = planAccounts(records, state.accounts).filter((a) => a.rows > 0);
+  const prev = await fetchAll(() => sb.from("transactions").select("account_id,external_id").eq("source", "moneymanager").order("id"));
+  const existing = new Set(prev.map((r) => r.account_id + "|" + r.external_id));
+  const cp = planCategories(records, state.categories);
+
+  const accRow = (a, i) => `
+    <div class="maprow"><div><strong>${esc(a.raw)}</strong> <span class="muted">· ${a.rows} movimientos</span></div>
+      <label class="f">Guardar en<select data-acc="${i}"><option value="">＋ Crear cuenta nueva «${esc(a.newName)}»</option>${activeAccounts().map((x) => `<option value="${x.id}" ${x.id === a.matchId ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>
+      <label class="f" data-balbox="${i}">Saldo actual de la cuenta nueva (€, opcional)<input type="number" step="0.01" data-bal="${i}" placeholder="0"></label>
+    </div>`;
+
+  out.innerHTML = `
+    <div class="grid g3" style="margin-bottom:10px">
+      <div class="kpi"><div class="l">Movimientos</div><div class="v">${s.rows}</div><div class="s muted">${fmtRange(s.from, s.to)}</div></div>
+      <div class="kpi"><div class="l">Ingresos</div><div class="v pos">${eur(s.income)}</div></div>
+      <div class="kpi"><div class="l">Gastos</div><div class="v neg">${eur(s.expenses)}</div><div class="s muted">${s.transfers} filas son traspasos</div></div>
+    </div>
+    <p class="hint" style="margin:0 0 8px">Cuentas del archivo:</p>
+    ${plan.map(accRow).join("")}
+    <p class="hint">${cp.toCreate.length ? `Categorías nuevas que se crearán: ${esc(cp.toCreate.map((c) => c.name).join(", "))}. ` : "Todas las categorías ya existen. "}Las subcategorías se guardan en cada movimiento. Los traspasos entre cuentas no cuentan como gasto ni ingreso.${skipped ? ` Filas ignoradas: ${skipped}.` : ""}</p>
+    <label class="row" style="font-size:13px;margin:8px 0"><input type="checkbox" id="mmUpd" checked> Actualizar los ya importados con los cambios hechos en Money Manager</label>
+    <div id="mmStats" class="hint" style="margin:6px 0 10px"></div>
+    <button class="btn primary" id="mmGo">Importar</button>`;
+
+  const mapping = () => new Map(plan.map((a, i) => [a.raw, out.querySelector(`[data-acc="${i}"]`).value || null]));
+  const refresh = () => {
+    const m = mapping();
+    plan.forEach((a, i) => out.querySelector(`[data-balbox="${i}"]`).classList.toggle("hidden", !!m.get(a.raw)));
+    const ex = records.filter((r) => m.get(r.accountRaw) && existing.has(m.get(r.accountRaw) + "|" + r.externalId)).length;
+    $("#mmStats").innerHTML = `<strong>${records.length - ex}</strong> nuevos · ${ex} ya estaban importados`;
+  };
+  out.querySelectorAll("select[data-acc]").forEach((x) => (x.onchange = refresh));
+  refresh();
+
+  $("#mmGo").onclick = async (e) => {
+    const btn = e.target; btn.disabled = true; btn.textContent = "Importando…";
+    try {
+      const update = $("#mmUpd").checked;
+      const m = mapping();
+      const created = [];
+      const accId = new Map();
+      for (const [i, a] of plan.entries()) {
+        if (m.get(a.raw)) { accId.set(a.raw, m.get(a.raw)); continue; }
+        const bal = parseFloat(out.querySelector(`[data-bal="${i}"]`).value || "0") || 0;
+        const row = check(await sb.from("accounts").insert({ name: a.newName, institution: a.newName, type: a.newType, source: "manual", color: a.color, current_balance: bal, balance_updated_at: new Date().toISOString() }).select().single());
+        accId.set(a.raw, row.id); created.push(row);
+      }
+      const accType = (raw) => { const id = accId.get(raw); const acc = id && [...state.accounts, ...created].find((x) => x.id === id); return acc ? acc.type : guessAccountType(raw); };
+
+      const trCats = [...new Set(records.filter((r) => r.kind === "transfer").map((r) => transferCategoryName(r, accType)))].map((n) => ({ name: n, kind: "transferencia", color: "#CCCCCC" }));
+      await ensureCategories([...cp.toCreate, ...trCats]);
+
+      const recs = records.map((r) => ({
+        account_id: accId.get(r.accountRaw), booking_date: r.date, amount: r.amount, currency: "EUR",
+        description: r.note || r.subcategory || r.category || "Traspaso",
+        counterparty: r.kind === "transfer" ? cleanAccountName(r.counterRaw) : null,
+        category_id: catIdByName(r.kind === "transfer" ? transferCategoryName(r, accType) : cp.names.get(`${r.kind}|${r.category}`)),
+        subcategory: r.subcategory, notes: r.notes, source: "moneymanager", external_id: r.externalId,
+      }));
+      for (const part of chunks(recs)) check(await sb.from("transactions").upsert(part, { onConflict: "account_id,external_id", ignoreDuplicates: !update }));
+      const ex = recs.filter((r) => existing.has(r.account_id + "|" + r.external_id)).length;
+      await saveSnapshot();
+      out.innerHTML = `<div class="card pos" style="margin:0"><strong>Importación completada.</strong><br>${recs.length - ex} movimientos nuevos${ex ? ` · ${ex} ya existían${update ? " (actualizados)" : " (sin tocar)"}` : ""}.${created.length ? `<br>Cuentas creadas: ${esc(created.map((c) => c.name).join(", "))}. Revisa su saldo en <a href="#cuentas">Cuentas</a>.` : ""}</div>
+        <p class="hint">Consejo: cada mes, actualiza el saldo de tus cuentas en <a href="#cuentas">Cuentas</a> para que el patrimonio sea exacto.</p>`;
+      toast("Money Manager importado", 4000);
+    } catch (err) { toast("Error: " + dbHint(err).message, 9000); btn.disabled = false; btn.textContent = "Importar"; }
+  };
+}
+
+// ---------------- Trade Republic ----------------
+async function trRead(file) {
+  const out = $("#trOut");
+  out.innerHTML = `<p class="muted">Leyendo el archivo…</p>`;
+  try {
+    const text = await file.text();
+    const res = Papa.parse(text, { header: true, skipEmptyLines: true });
+    const parsed = parseTradeRepublic(res.data);
+    await trPreview(parsed);
+  } catch (e) { out.innerHTML = `<p class="neg">${esc(e.message)}</p>`; console.error(e); }
+}
+
+async function trPreview(t) {
+  const out = $("#trOut");
+  const guess = state.accounts.find((a) => !a.archived && ["traderepublic", "tr"].includes(normName(a.name)));
+  const [opsPrev, txPrev] = await Promise.all([
+    fetchAll(() => sb.from("investment_ops").select("external_id").like("external_id", "tr-%").order("id")),
+    fetchAll(() => sb.from("transactions").select("external_id").eq("source", "traderepublic").order("id")),
+  ]);
+  const haveOps = new Set(opsPrev.map((r) => r.external_id)), haveTx = new Set(txPrev.map((r) => r.external_id));
+  const newOps = t.ops.filter((o) => !haveOps.has(o.externalId));
+  const newCash = t.cash.filter((c) => !haveTx.has(c.externalId));
+  const cashCats = newCash.filter((c) => c.kind === "gasto" && !c.category).length;
+  const newCard = newCash.filter((c) => c.group === "card");
+  const newOther = newCash.filter((c) => c.group !== "card");
+  const cardTotal = newCard.reduce((s, c) => s - c.amount, 0);
+
+  out.innerHTML = `
+    <div class="grid g3" style="margin-bottom:10px">
+      <div class="kpi"><div class="l">Filas</div><div class="v">${t.ops.length + t.cash.length}</div><div class="s muted">${fmtRange(t.from, t.to)}</div></div>
+      <div class="kpi"><div class="l">Operaciones de inversión</div><div class="v">${t.ops.length}</div><div class="s muted">${newOps.length} nuevas</div></div>
+      <div class="kpi"><div class="l">Movimientos de cuenta</div><div class="v">${t.cash.length}</div><div class="s muted">${newCash.length} nuevos · tarjeta ${eur(cardTotal)}</div></div>
+    </div>
+    <label class="f">Cuenta de Trade Republic<select id="trAcc"><option value="">＋ Crear cuenta «Trade Republic» (Broker)</option>${activeAccounts().map((x) => `<option value="${x.id}" ${x.id === guess?.id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>
+    <label class="row" style="font-size:13px;margin:10px 0 4px"><input type="checkbox" id="trOps" checked> Importar operaciones y posiciones (${newOps.length} nuevas)</label>
+    <label class="row" style="font-size:13px;margin:4px 0"><input type="checkbox" id="trCash" checked> Intereses, dividendos, saveback y transferencias (${newOther.length} nuevos)</label>
+    <label class="row" style="font-size:13px;margin:4px 0;align-items:flex-start"><input type="checkbox" id="trCard"> <span>Pagos con tarjeta (${newCard.length} nuevos, ${eur(cardTotal)}). <strong>Déjalo sin marcar si ya los apuntas en Money Manager</strong>: se contarían dos veces.</span></label>
+    <label class="f" style="margin-top:10px">Efectivo en Trade Republic (€)<input type="number" step="0.01" id="trBal" value="${t.impliedCash}"></label>
+    <p class="hint">El efectivo se calcula sumando todo el export (${t.impliedCash.toLocaleString("es-ES", { minimumFractionDigits: 2 })} €). Compruébalo con tu app de Trade Republic; si el export no empieza en la apertura de la cuenta, será distinto. Vacío = no cambiar.</p>
+    <div id="trPos"></div>
+    <p class="hint">${t.holder ? "Las transferencias desde/hacia tu nombre se tratan como traspasos propios (no cuentan como ingreso ni gasto). " : ""}Si importas los pagos con tarjeta, se categorizan por tipo de comercio${cashCats ? ` (${cashCats} sin categoría)` : ""}. Las compras y ventas de acciones no cuentan como gasto.</p>
+    <button class="btn primary" id="trGo">Importar</button>`;
+
+  const draw = () => {
+    const accId = $("#trAcc").value;
+    const ex = accId ? state.holdings.filter((h) => h.account_id === accId) : [];
+    const pos = buildPositions($("#trOps").checked ? newOps : [], ex).filter((h) => h.quantity > 1e-6);
+    $("#trPos").innerHTML = pos.length ? `<p class="hint" style="margin:10px 0 4px">Posiciones resultantes (compara con tu app; el precio es el de la última operación y habrá que actualizarlo):</p>
+      <div class="tablebox"><table><thead><tr><th>Activo</th><th class="num">Cantidad</th><th class="num">Aportado</th><th class="num">Últ. precio</th></tr></thead><tbody>${pos.map((h) => `<tr><td>${esc(h.name)}<div class="muted" style="font-size:11px">${esc(h.isin || "")}</div></td><td class="num">${h.quantity.toLocaleString("es-ES", { maximumFractionDigits: 6 })}</td><td class="num">${eur2(h.cost_basis)}</td><td class="num">${h.last_price != null ? eur2(Number(h.last_price)) : "—"}</td></tr>`).join("")}</tbody></table></div>` : "";
+  };
+  $("#trAcc").onchange = draw; $("#trOps").onchange = draw; draw();
+
+  $("#trGo").onclick = async (e) => {
+    const btn = e.target; btn.disabled = true; btn.textContent = "Importando…";
+    try {
+      const doOps = $("#trOps").checked, doCash = $("#trCash").checked, doCard = $("#trCard").checked;
+      const selCash = newCash.filter((c) => (c.group === "card" ? doCard : doCash));
+      let accId = $("#trAcc").value;
+      if (!accId) {
+        accId = check(await sb.from("accounts").insert({ name: "Trade Republic", institution: "Trade Republic", type: "broker", source: "manual", color: "#7F77DD", current_balance: 0, balance_updated_at: new Date().toISOString() }).select().single()).id;
+      }
+      let nPos = 0;
+      if (doOps) {
+        const exist = check(await sb.from("holdings").select("*").eq("account_id", accId));
+        const pos = buildPositions(newOps, exist);
+        const idByKey = new Map(exist.map((h) => [h.isin || h.name, h.id]));
+        const now = new Date().toISOString();
+        for (const h of pos) {
+          const key = h.isin || h.name;
+          if (h.id) {
+            check(await sb.from("holdings").update({ quantity: h.quantity, cost_basis: h.cost_basis, last_price: h.last_price ?? null, price_updated_at: now }).eq("id", h.id));
+          } else if (h.quantity > 1e-6) {
+            const row = check(await sb.from("holdings").insert({ account_id: accId, name: h.name, isin: h.isin || null, asset_type: h.asset_type || "accion", quantity: h.quantity, cost_basis: h.cost_basis, last_price: h.last_price ?? null, price_source: "manual", price_updated_at: now }).select().single());
+            idByKey.set(key, row.id);
+          }
+          if (h.quantity > 1e-6) nPos++;
+        }
+        const opRows = newOps.map((o) => ({ account_id: accId, holding_id: idByKey.get(o.isin || o.name) ?? null, date: o.date, type: o.type, quantity: o.qty || null, price: o.price, amount: o.amount, fees: o.fees, external_id: o.externalId }));
+        for (const part of chunks(opRows)) check(await sb.from("investment_ops").upsert(part, { onConflict: "account_id,external_id", ignoreDuplicates: true }));
+      }
+      if (selCash.length) {
+        const need = [];
+        for (const c of selCash) if (c.category) need.push({ name: c.category, kind: c.kind === "transfer" ? "transferencia" : c.kind, color: c.kind === "ingreso" ? "#5DCAA5" : c.kind === "transfer" ? "#CCCCCC" : C.gray });
+        await ensureCategories(need);
+        const rows = selCash.map((c) => ({ account_id: accId, booking_date: c.date, amount: c.amount, currency: "EUR", description: c.description, counterparty: c.counterparty, category_id: catIdByName(c.category), subcategory: c.subcategory, source: "traderepublic", external_id: c.externalId }));
+        for (const part of chunks(rows)) check(await sb.from("transactions").upsert(part, { onConflict: "account_id,external_id", ignoreDuplicates: true }));
+      }
+      const bal = $("#trBal").value;
+      if (bal !== "") check(await sb.from("accounts").update({ current_balance: parseFloat(bal), balance_updated_at: new Date().toISOString() }).eq("id", accId));
+      await saveSnapshot();
+      out.innerHTML = `<div class="card pos" style="margin:0"><strong>Importación completada.</strong><br>${doOps ? `${newOps.length} operaciones nuevas · ${nPos} posiciones abiertas. ` : ""}${selCash.length} movimientos de cuenta nuevos.</div>
+        <p class="hint">Revisa los precios actuales en <a href="#inversiones">Inversiones</a> (editar posición): ahora mismo valen lo que costó la última operación.</p>`;
+      toast("Trade Republic importado", 4000);
+    } catch (err) { toast("Error: " + dbHint(err).message, 9000); btn.disabled = false; btn.textContent = "Importar"; }
+  };
+}
+
+// ======================================================================
 // Router y arranque
 // ======================================================================
 const VIEWS = { resumen: viewResumen, movimientos: viewMovimientos, cuentas: viewCuentas, inversiones: viewInversiones, importar: viewImportar, ajustes: viewAjustes };
@@ -770,6 +1015,7 @@ async function start() {
     };
     return;
   }
+  state.uid = session.user.id;
   $("#app").classList.remove("hidden");
   document.querySelectorAll("#tabs .pill").forEach((b) => (b.onclick = () => (location.hash = b.dataset.view)));
   window.addEventListener("hashchange", () => { render(); window.scrollTo(0, 0); });
@@ -779,15 +1025,7 @@ async function start() {
     if (document.hidden) { hiddenAt = Date.now(); return; }
     if (hiddenAt && Date.now() - hiddenAt > 5 * 60 * 1000 && !$("#dlg").open) { try { await loadBase(); await render(); } catch (_) {} }
   });
-  $("#btnSync").onclick = async (e) => {
-    e.target.disabled = true; e.target.textContent = "Sincronizando…";
-    try {
-      const r = await callFn({ action: "sync" });
-      toast(`${r.synced} movimientos revisados${r.errors?.length ? " · Avisos: " + r.errors.join(" · ") : ""}`, r.errors?.length ? 8000 : 3500);
-      await loadBase(); render();
-    } catch (err) { toast("Error: " + err.message, 7000); }
-    e.target.disabled = false; e.target.textContent = "Sincronizar";
-  };
+  $("#btnSync").onclick = () => { location.hash = "importar"; };
   await loadBase();
   render();
 }

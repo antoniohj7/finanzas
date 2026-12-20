@@ -1,7 +1,7 @@
 // Service worker de Finanzas: abre la app al instante y la deja funcionar sin red (solo el "esqueleto").
 // Los datos (Supabase) y Enable Banking NUNCA pasan por aquí ni se guardan en caché.
-const V = "finanzas-v1";
-const SHELL = ["./", "index.html", "styles.css", "app.js", "config.js", "manifest.webmanifest", "icons/icon-192.png"];
+const V = "finanzas-v2";
+const SHELL = ["./", "index.html", "styles.css", "app.js", "mm.js", "tr.js", "config.js", "manifest.webmanifest", "icons/icon-192.png"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(V).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
