@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Conectando banco…</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="login">
+    <h1>Conectando tu banco</h1>
+    <p id="msg" class="muted">Guardando la conexión y descargando movimientos. Puede tardar hasta un minuto…</p>
+    <p><a href="./#cuentas" id="back" class="hidden">Volver a la app</a></p>
+  </div>
+  <script type="module">
+    import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
+    import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
+    const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    const msg = document.getElementById("msg");
+    const back = document.getElementById("back");
+    const p = new URLSearchParams(location.search);
+    (async () => {
+      try {
+        if (p.get("error")) throw new Error(`El banco devolvió: ${p.get("error")} ${p.get("error_description") || ""}`);
+        const { data: { session } } = await sb.auth.getSession();
+        if (!session) throw new Error("No hay sesión iniciada en este navegador. Entra en la web, inicia sesión y repite la conexión. (Si tienes la app instalada en iPhone, conecta el banco desde Safari: la app instalada y Safari no comparten la sesión.)");
+        const { data, error } = await sb.functions.invoke("finanzas", {
+          body: { action: "callback", code: p.get("code"), state: p.get("state") },
+        });
+        if (error) {
+          let detail = error.message;
+          try { detail = (await error.context.json()).error || detail; } catch (_) {}
+          throw new Error(detail);
+        }
+        msg.className = "pos";
+        msg.textContent = `Banco conectado: ${data.accounts} cuenta(s), ${data.synced} movimientos importados.` +
+          (data.errors?.length ? ` Avisos: ${data.errors.join(" · ")}` : "");
+        history.replaceState(null, "", location.pathname);
+        setTimeout(() => (location.href = "./#cuentas"), 2500);
+      } catch (e) {
+        msg.className = "neg";
+        msg.textContent = e.message;
+      } finally {
+        back.classList.remove("hidden");
+      }
+    })();
+  </script>
+</body>
+</html>
